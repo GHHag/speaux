@@ -20,6 +20,9 @@ thiserror = { version= "2.0.21" }
 [dev-dependencies]
 tokio = { version = "1.53.3", features = ["rt-multi-thread"] }
 
+[lints.rust]
+non_shorthand_field_patterns = "allow"
+
 [lints.clippy]
 redundant_field_names = "allow"
 needless_return = "allow"

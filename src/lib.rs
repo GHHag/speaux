@@ -63,7 +63,6 @@ Box	            Where is it in this image?	    box (top, bottom, left, right), c
 Any mix of question types can go in a single request. Every question is evaluated in parallel and in isolation against the same state in one go. Adding questions barely changes the response time. Each question is evaluated independently, so adding more questions does not create context-rot.
 
 You can ask one question or send several together. Every question in a request sees the same state, is evaluated independently, and returns a typed answer under the ID you chose.
-
 Every question has an ID, a type, and instructions. Choice and Score questions also take criteria, which define the options for a Choice question or the levels for a Score. Noul questions accept criteria as an optional clarification of what yes and no mean.
 - ID. The key you pick, such as refund_requested. It identifies the answer in the response.
 - type. One of choice, score, noul, or box.
@@ -92,6 +91,22 @@ Some question types also return confidence; each type’s page says whether its 
 */
 
 /*
+Reuse clients
+Make sure to reuse a client instance when sending multiple requests. Setting up a new client involves the overhead of starting new connections and TLS handshakes.
+
+Ensure zstd is available
+The clients compress request bodies of 1 KiB or more with zstd, which reduces upload size and time, especially for large states.
+Compression can be configured or disabled via the compression client constructor argument.
+
+Create a client per thread
+TypeSafeClient can be shared between threads, but under heavy load its connection pool becomes the bottleneck. Create one client per thread and reuse it for every request that thread sends.
+
+HTTP/2
+The clients use HTTP/1.1 by default and can switch to HTTP/2:
+    - HTTP/1.1 sends one request at a time per connection and opens a connection for each concurrent request, up to the connection limit. Concurrency scales with the number of connections, at the cost of a TLS handshake for each new one.
+    - HTTP/2 multiplexes every request from one client over a single connection. It needs only one handshake and one socket, but that connection caps the client’s throughput.
+Keep the default HTTP/1.1 for high request rates. Use HTTP/2 for low to moderate concurrency when you want fewer connections, for example behind a proxy or firewall that limits them.
+
 
 */
 
@@ -99,34 +114,49 @@ Some question types also return confidence; each type’s page says whether its 
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
+    use std::{collections::HashMap, time::Duration};
 
-    use reqwest::Client as ReqwestClient;
+    use serde_json::Value;
     use tokio::runtime::Runtime;
 
     fn create_client() -> Client {
+        let retry_policy = reqwest::retry::never();
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(reqwest::header::HOST, "world".parse().unwrap());
+
+        let reqwest_client = reqwest::ClientBuilder::new()
+            .timeout(Duration::new(10, 0))
+            .retry(retry_policy)
+            .default_headers(headers)
+            .build()
+            .unwrap();
+
         Client::new(
             "test".to_string(),
             "http://localhost:8080".to_string(),
-            None,
-            ReqwestClient::new(),
+            "ggml-org/Laya-GGUF",
+            reqwest_client,
         )
         .unwrap()
     }
 
     fn build_decision_basis() -> DecisionBasis {
+        let mut extra_body: HashMap<String, Option<Value>> = HashMap::new();
+        extra_body.insert(String::from("test"), Some(vec!["abc", "def"].into()));
+
         DecisionBasis::new("I was charged twice. Please help.".into())
             .with_question(
                 "billing".to_string(),
                 Question::Noul {
-                    instructions: "Is this about billing?".into(),
+                    instructions: Some("Is this about billing?".into()),
                     criteria: None,
                 },
             )
             .with_question(
                 "tone".to_string(),
                 Question::Choice {
-                    instructions: "What is the tone?".into(),
+                    instructions: Some("What is the tone?".into()),
                     criteria: HashMap::from([
                         ("calm".to_string(), None),
                         ("angry".to_string(), None),
@@ -136,7 +166,7 @@ mod tests {
             .with_question(
                 "frustration".to_string(),
                 Question::Score {
-                    instructions: "How frustrated the customer appears".into(),
+                    instructions: Some("How frustrated the customer appears".into()),
                     criteria: vec![
                         "Calm, just stating facts".into(),
                         "Frustrated but civil".into(),
@@ -145,6 +175,7 @@ mod tests {
                 },
             )
             .with_model(String::from("ggml-org/Laya-GGUF"))
+            .with_extra_body(extra_body)
     }
 
     fn create_decision_basis() -> DecisionBasis {
@@ -152,14 +183,14 @@ mod tests {
             (
                 "billing".to_string(),
                 Question::Noul {
-                    instructions: "Is this about billing?".into(),
+                    instructions: Some("Is this about billing?".into()),
                     criteria: None,
                 },
             ),
             (
                 "tone".to_string(),
                 Question::Choice {
-                    instructions: "What is the tone?".into(),
+                    instructions: Some("What is the tone?".into()),
                     criteria: HashMap::from([
                         ("calm".to_string(), None),
                         ("angry".to_string(), None),
@@ -169,7 +200,7 @@ mod tests {
             (
                 "frustration".to_string(),
                 Question::Score {
-                    instructions: "How frustrated the customer appears".into(),
+                    instructions: Some("How frustrated the customer appears".into()),
                     criteria: vec![
                         "Calm, just stating facts".into(),
                         "Frustrated but civil".into(),
@@ -179,7 +210,11 @@ mod tests {
             ),
         ]);
 
+        let mut extra_body: HashMap<String, Option<Value>> = HashMap::new();
+        extra_body.insert(String::from("test"), Some(vec!["abc", "def"].into()));
+
         DecisionBasis::with_questions("I was charged twice. Please help.".into(), questions)
+            .with_extra_body(extra_body)
     }
 
     #[test]
@@ -191,10 +226,17 @@ mod tests {
 
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
-            let decision = client.make_decision(decision_basis_1).await.unwrap();
+            let mut extra_headers = reqwest::header::HeaderMap::new();
+            extra_headers.append(reqwest::header::AUTHORIZATION, "test".parse().unwrap());
+            extra_headers.append(reqwest::header::HOST, "earth".parse().unwrap());
+
+            let decision = client
+                .make_decision(decision_basis_1, Some(extra_headers))
+                .await
+                .unwrap();
             println!("DECISION\n{:?}", decision);
 
-            let decision = client.make_decision(decision_basis_2).await.unwrap();
+            let decision = client.make_decision(decision_basis_2, None).await.unwrap();
             println!("DECISION\n{:?}", decision);
 
             for (question_type, answer) in &decision.answers {

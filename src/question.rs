@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::client::ClientError;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NoulCriteria {
     true_criteria: Option<Value>,
@@ -13,15 +15,15 @@ pub struct NoulCriteria {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Question {
     Noul {
-        instructions: Value,
+        instructions: Option<Value>,
         criteria: Option<NoulCriteria>,
     },
     Choice {
-        instructions: Value,
+        instructions: Option<Value>,
         criteria: HashMap<String, Option<Value>>,
     },
     Score {
-        instructions: Value,
+        instructions: Option<Value>,
         criteria: Vec<Value>,
     },
 }
@@ -31,10 +33,8 @@ pub struct DecisionBasis {
     state: Value,
     questions: HashMap<String, Question>,
     model: Option<String>,
-    // retry: Option<RetryPolicy>,
-    // timeout: Option<f32>,
-    // extra_headers: Option<HashMap<String, String>>,
-    // extra_body: Option<HashMap<String, Option<Value>>>,
+    #[serde(flatten)]
+    extra_body: Option<HashMap<String, Option<Value>>>,
 }
 
 impl DecisionBasis {
@@ -43,6 +43,7 @@ impl DecisionBasis {
             state: state,
             questions: HashMap::new(),
             model: None,
+            extra_body: None,
         }
     }
 
@@ -57,6 +58,7 @@ impl DecisionBasis {
             state: state,
             questions: questions,
             model: None,
+            extra_body: None,
         }
     }
 
@@ -66,35 +68,39 @@ impl DecisionBasis {
         self
     }
 
-    // pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
-    //     self.retry = Some(retry_policy);
-    //
-    //     self
-    // }
+    pub fn with_extra_body(mut self, extra_body: HashMap<String, Option<Value>>) -> Self {
+        self.extra_body = Some(extra_body);
 
-    // pub fn with_timeout(mut self, timeout: f32) -> Self {
-    //     self.timeout = Some(timeout);
-    //
-    //     self
-    // }
-
-    // pub fn with_extra_headers(mut self, extra_headers: HashMap<String, String>) -> Self {
-    //     self.extra_headers = extra_headers;
-    //
-    //     self
-    // }
-
-    // pub fn with_extra_body(mut self, extra_body: HashMap<String, Option<Value>>) -> Self {
-    //     self.extra_body = extra_body;
-    //
-    //     self
-    // }
-
-    fn normalize_decision_basis(self) -> HashMap<String, Question> {
-        self.questions
+        self
     }
 
-    fn _validate_score_criteria(&self) -> Result<(), &'static str> {
+    pub fn resolve_model(&mut self, model: &'static str) {
+        if self.model.is_none() {
+            self.model = Some(model.to_string());
+        }
+    }
+
+    pub fn validate_decision_basis(&self) -> Result<(), ClientError> {
+        if self.questions.is_empty() {
+            return Err(ClientError::Decision(String::from(
+                "At least one question is required.",
+            )));
+        }
+
+        for (name, question) in &self.questions {
+            if let Question::Score {
+                instructions: _instructions,
+                criteria: criteria,
+            } = question
+                && criteria.is_empty()
+            {
+                return Err(ClientError::Decision(format!(
+                    "Score question '{}' has no criteria. At least one score is required.",
+                    name,
+                )));
+            }
+        }
+
         Ok(())
     }
 }

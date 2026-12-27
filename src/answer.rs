@@ -112,6 +112,6 @@ impl Decision {
         response
             .json::<Decision>()
             .await
-            .map_err(|e| ClientError::RequestError(e))
+            .map_err(ClientError::Request)
     }
 }
