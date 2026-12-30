@@ -2,42 +2,57 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use serde_json::Value;
+use thiserror::Error;
 
-use crate::client::ClientError;
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct NoulCriteria {
-    true_criteria: Option<Value>,
-    false_criteria: Option<Value>,
+    #[serde(rename = "true", skip_serializing_if = "Option::is_none")]
+    pub true_criteria: Option<Value>,
+    #[serde(rename = "false", skip_serializing_if = "Option::is_none")]
+    pub false_criteria: Option<Value>,
+}
+
+impl NoulCriteria {
+    fn has_description(&self) -> bool {
+        is_described(&self.true_criteria) || is_described(&self.false_criteria)
+    }
+}
+
+fn is_described(value: &Option<Value>) -> bool {
+    value.as_ref().is_some_and(|value| !value.is_null())
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Question {
     Noul {
+        #[serde(skip_serializing_if = "Option::is_none")]
         instructions: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         criteria: Option<NoulCriteria>,
     },
     Choice {
+        #[serde(skip_serializing_if = "Option::is_none")]
         instructions: Option<Value>,
         criteria: HashMap<String, Option<Value>>,
     },
     Score {
+        #[serde(skip_serializing_if = "Option::is_none")]
         instructions: Option<Value>,
         criteria: Vec<Value>,
     },
 }
 
 #[derive(Debug, Serialize)]
-pub struct DecisionBasis {
+pub struct DecisionBasis<'a> {
     state: Value,
     questions: HashMap<String, Question>,
-    model: Option<String>,
+    pub(crate) model: Option<&'a str>,
     #[serde(flatten)]
     extra_body: Option<HashMap<String, Option<Value>>>,
 }
 
-impl DecisionBasis {
+impl<'a> DecisionBasis<'a> {
     pub fn new(state: Value) -> Self {
         Self {
             state: state,
@@ -53,16 +68,13 @@ impl DecisionBasis {
         self
     }
 
-    pub fn with_questions(state: Value, questions: HashMap<String, Question>) -> Self {
-        Self {
-            state: state,
-            questions: questions,
-            model: None,
-            extra_body: None,
-        }
+    pub fn with_questions(mut self, questions: HashMap<String, Question>) -> Self {
+        self.questions = questions;
+
+        self
     }
 
-    pub fn with_model(mut self, model: String) -> Self {
+    pub fn with_model(mut self, model: &'a str) -> Self {
         self.model = Some(model);
 
         self
@@ -74,33 +86,46 @@ impl DecisionBasis {
         self
     }
 
-    pub fn resolve_model(&mut self, model: &'static str) {
-        if self.model.is_none() {
-            self.model = Some(model.to_string());
-        }
-    }
-
-    pub fn validate_decision_basis(&self) -> Result<(), ClientError> {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         if self.questions.is_empty() {
-            return Err(ClientError::Decision(String::from(
-                "At least one question is required.",
-            )));
+            return Err(ValidationError::NoQuestions);
         }
 
         for (name, question) in &self.questions {
-            if let Question::Score {
-                instructions: _instructions,
-                criteria: criteria,
-            } = question
-                && criteria.is_empty()
-            {
-                return Err(ClientError::Decision(format!(
-                    "Score question '{}' has no criteria. At least one score is required.",
-                    name,
-                )));
+            match question {
+                Question::Score { criteria, .. } if criteria.is_empty() => {
+                    return Err(ValidationError::EmptyScoreCriteria { name: name.clone() });
+                }
+                Question::Choice { criteria, .. } if criteria.is_empty() => {
+                    return Err(ValidationError::EmptyChoiceCriteria { name: name.clone() });
+                }
+                Question::Noul {
+                    instructions,
+                    criteria,
+                } if !is_described(instructions)
+                    && !criteria.as_ref().is_some_and(NoulCriteria::has_description) =>
+                {
+                    return Err(ValidationError::UndescribedNoul { name: name.clone() });
+                }
+                _ => {}
             }
         }
 
         Ok(())
     }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ValidationError {
+    #[error("At least one question is required.")]
+    NoQuestions,
+
+    #[error("Score question '{name}' has no criteria. At least one score is required.")]
+    EmptyScoreCriteria { name: String },
+
+    #[error("Choice question '{name}' has no criteria. At least one choice is required.")]
+    EmptyChoiceCriteria { name: String },
+
+    #[error("Noul question '{name}' needs instructions or at least one described outcome.")]
+    UndescribedNoul { name: String },
 }

@@ -2,8 +2,9 @@ mod answer;
 mod client;
 mod question;
 
-pub use client::Client;
-pub use question::{DecisionBasis, Question};
+pub use answer::{Answer, Decision, Usage};
+pub use client::{Client, ClientError};
+pub use question::{DecisionBasis, NoulCriteria, Question, ValidationError};
 
 /*
 State
@@ -106,8 +107,6 @@ The clients use HTTP/1.1 by default and can switch to HTTP/2:
     - HTTP/1.1 sends one request at a time per connection and opens a connection for each concurrent request, up to the connection limit. Concurrency scales with the number of connections, at the cost of a TLS handshake for each new one.
     - HTTP/2 multiplexes every request from one client over a single connection. It needs only one handshake and one socket, but that connection caps the client’s throughput.
 Keep the default HTTP/1.1 for high request rates. Use HTTP/2 for low to moderate concurrency when you want fewer connections, for example behind a proxy or firewall that limits them.
-
-
 */
 
 #[cfg(test)]
@@ -116,7 +115,7 @@ mod tests {
 
     use std::{collections::HashMap, time::Duration};
 
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tokio::runtime::Runtime;
 
     fn create_client() -> Client {
@@ -135,22 +134,27 @@ mod tests {
         Client::new(
             "test".to_string(),
             "http://localhost:8080".to_string(),
-            "ggml-org/Laya-GGUF",
+            String::from("ggml-org/Laya-GGUF"),
             reqwest_client,
         )
         .unwrap()
     }
 
-    fn build_decision_basis() -> DecisionBasis {
+    fn build_decision_basis() -> DecisionBasis<'static> {
         let mut extra_body: HashMap<String, Option<Value>> = HashMap::new();
         extra_body.insert(String::from("test"), Some(vec!["abc", "def"].into()));
+
+        let noul_criteria = Some(NoulCriteria {
+            true_criteria: Some(json!("test")),
+            false_criteria: Some(json!("test")),
+        });
 
         DecisionBasis::new("I was charged twice. Please help.".into())
             .with_question(
                 "billing".to_string(),
                 Question::Noul {
                     instructions: Some("Is this about billing?".into()),
-                    criteria: None,
+                    criteria: noul_criteria,
                 },
             )
             .with_question(
@@ -174,11 +178,11 @@ mod tests {
                     ],
                 },
             )
-            .with_model(String::from("ggml-org/Laya-GGUF"))
+            .with_model("ggml-org/Laya-GGUF")
             .with_extra_body(extra_body)
     }
 
-    fn create_decision_basis() -> DecisionBasis {
+    fn create_decision_basis() -> DecisionBasis<'static> {
         let questions = HashMap::from([
             (
                 "billing".to_string(),
@@ -213,8 +217,32 @@ mod tests {
         let mut extra_body: HashMap<String, Option<Value>> = HashMap::new();
         extra_body.insert(String::from("test"), Some(vec!["abc", "def"].into()));
 
-        DecisionBasis::with_questions("I was charged twice. Please help.".into(), questions)
+        DecisionBasis::new("I was charged twice. Please help.".into())
+            .with_questions(questions)
             .with_extra_body(extra_body)
+    }
+
+    fn create_badly_formatted_decision_basis() -> DecisionBasis<'static> {
+        let questions = HashMap::from([
+            (
+                "billing".to_string(),
+                Question::Noul {
+                    instructions: Some("Is this about billing?".into()),
+                    criteria: None,
+                },
+            ),
+            (
+                "tone".to_string(),
+                Question::Choice {
+                    instructions: Some("What is the tone?".into()),
+                    criteria: HashMap::from([
+                        ("calm".to_string(), None),
+                        ("angry".to_string(), None),
+                    ]),
+                },
+            ),
+        ]);
+        DecisionBasis::new("I was charged twice. Please help.".into()).with_questions(questions)
     }
 
     #[test]
@@ -222,10 +250,17 @@ mod tests {
         let client = create_client();
 
         let decision_basis_1 = build_decision_basis();
+        decision_basis_1.validate().unwrap();
         let decision_basis_2 = create_decision_basis();
+        decision_basis_2.validate().unwrap();
+        let decision_basis_3 = create_badly_formatted_decision_basis();
+        decision_basis_3.validate().unwrap();
 
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
+            let models = client.models().await.unwrap();
+            println!("MODELS:\n{:?}", models.text().await);
+
             let mut extra_headers = reqwest::header::HeaderMap::new();
             extra_headers.append(reqwest::header::AUTHORIZATION, "test".parse().unwrap());
             extra_headers.append(reqwest::header::HOST, "earth".parse().unwrap());
@@ -234,14 +269,17 @@ mod tests {
                 .make_decision(decision_basis_1, Some(extra_headers))
                 .await
                 .unwrap();
-            println!("DECISION\n{:?}", decision);
+            println!("\n\nDECISION:\n{:?}", decision);
 
             let decision = client.make_decision(decision_basis_2, None).await.unwrap();
-            println!("DECISION\n{:?}", decision);
+            println!("DECISION:\n{:?}", decision);
 
             for (question_type, answer) in &decision.answers {
-                println!("\n\nquestion: {question_type:?}\nanswer: {answer:?}");
+                println!("\n\nQUESTION:\n{:?}\nANSWER:\n{:?}", question_type, answer);
             }
+
+            let decision = client.make_decision(decision_basis_3, None).await.unwrap();
+            println!("DECISION:\n{:?}", decision);
         });
     }
 }
