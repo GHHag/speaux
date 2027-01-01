@@ -68,3 +68,16 @@ impl Decision {
             .map_err(ClientError::Request)
     }
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct Model {
+    pub name: String,
+    pub description: Option<String>,
+    pub release_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelList {
+    pub models: Vec<Model>,
+}
