@@ -2,6 +2,8 @@
 name = "speaux"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Async client for the system one decision model API"
 
 [profile.dev]
 opt-level = 0
